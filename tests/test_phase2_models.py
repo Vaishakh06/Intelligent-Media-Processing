@@ -98,3 +98,49 @@ class TestStorageHelpers:
         assert str(job_id) in path
         assert path.endswith("photo.jpg")
         assert path.startswith("uploads/")
+
+
+class TestStorageUpload:
+    """Test StorageClient.upload() call arguments."""
+
+    def test_upload_does_not_pass_boolean_upsert(self):
+        """Upload must not pass boolean 'upsert' in file_options.
+
+        storage3 DEFAULT_FILE_OPTIONS already includes 'x-upsert': 'false'
+        as a string. Passing 'upsert': False (boolean) causes
+        'bool' object has no attribute 'encode' in httpx header processing.
+        """
+        from app.core.storage import StorageClient
+
+        storage = StorageClient.__new__(StorageClient)
+        storage.bucket = "test-bucket"
+
+        # Capture the file_options passed to the underlying supabase client
+        captured_options = {}
+
+        class MockStorage:
+            def from_(self, bucket):
+                return self
+
+            def upload(self, path, file, file_options=None):
+                captured_options["file_options"] = file_options
+                return None
+
+        storage.supabase = type("SupabaseMock", (), {"storage": MockStorage()})()
+
+        storage.upload("test.jpg", b"fake bytes", "image/jpeg")
+
+        opts = captured_options.get("file_options", {})
+        # content-type should be present
+        assert opts.get("content-type") == "image/jpeg"
+        # upsert must NOT be present as a boolean
+        assert "upsert" not in opts, (
+            "upsert must not be passed as boolean in file_options; "
+            "storage3 DEFAULT_FILE_OPTIONS already provides x-upsert as string"
+        )
+        # No boolean values should be in file_options
+        for key, value in opts.items():
+            assert not isinstance(value, bool), (
+                f"file_options[{key!r}] is a boolean ({value}), "
+                "which causes 'bool' object has no attribute 'encode'"
+            )

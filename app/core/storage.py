@@ -21,7 +21,7 @@ class StorageClient:
             self.supabase.storage.from_(self.bucket).upload(
                 path=file_path,
                 file=file_bytes,
-                file_options={"content-type": content_type, "upsert": False},
+                file_options={"content-type": content_type},
             )
             return file_path
         except Exception as exc:

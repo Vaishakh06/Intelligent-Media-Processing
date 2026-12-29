@@ -219,16 +219,12 @@ class TestProcessImageTask:
         mock_session = MagicMock()
         mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
 
-        mock_rq_job = MagicMock()
-        mock_rq_job.retry_count = 0
-
         mock_storage = MagicMock()
         img_buf = io.BytesIO()
         PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
         mock_storage.download.return_value = img_buf.getvalue()
 
         with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
-             patch("app.jobs.tasks.get_current_job", return_value=mock_rq_job), \
              patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
              patch("app.jobs.tasks.run_all_checks", return_value={}), \
              patch("app.jobs.tasks.imagehash"), \
@@ -258,12 +254,10 @@ class TestProcessImageTask:
         mock_db_job = MagicMock(spec=ProcessingJob)
         mock_db_job.id = uuid.UUID(processing_id)
         mock_db_job.status = "pending"
+        mock_db_job.retry_count = 0
 
         mock_session = MagicMock()
         mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
-
-        mock_rq_job = MagicMock()
-        mock_rq_job.retry_count = 0
 
         mock_storage = MagicMock()
         img_buf = io.BytesIO()
@@ -271,7 +265,6 @@ class TestProcessImageTask:
         mock_storage.download.return_value = img_buf.getvalue()
 
         with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
-             patch("app.jobs.tasks.get_current_job", return_value=mock_rq_job), \
              patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Simulated processing error")), \
              patch("app.jobs.tasks.imagehash"), \
@@ -282,22 +275,23 @@ class TestProcessImageTask:
                 process_image(processing_id)
 
         assert mock_db_job.status == "pending"
-        assert mock_db_job.retry_count == 0
+        assert mock_db_job.retry_count == 1
         assert mock_db_job.next_retry_at is not None
 
     def test_process_image_failure_retries_exhausted(self):
         """Test processing task failure with retries exhausted."""
         processing_id = str(uuid.uuid4())
 
-        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job = MagicMock()
         mock_db_job.id = uuid.UUID(processing_id)
         mock_db_job.status = "processing"
+        mock_db_job.max_retries = 3
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+        mock_db_job.retry_count = 4
 
         mock_session = MagicMock()
         mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
-
-        mock_rq_job = MagicMock()
-        mock_rq_job.retry_count = 3
 
         mock_storage = MagicMock()
         img_buf = io.BytesIO()
@@ -305,7 +299,6 @@ class TestProcessImageTask:
         mock_storage.download.return_value = img_buf.getvalue()
 
         with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
-             patch("app.jobs.tasks.get_current_job", return_value=mock_rq_job), \
              patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Final failure")), \
              patch("app.jobs.tasks.imagehash"), \
@@ -317,6 +310,125 @@ class TestProcessImageTask:
 
         assert mock_db_job.status == "failed"
         assert mock_db_job.failed_at is not None
+        assert mock_db_job.next_retry_at is None
+        assert mock_db_job.retry_count == 5
+
+
+class TestTransactionRecovery:
+    """Test SQLAlchemy transaction recovery when commits fail."""
+
+    def test_safe_commit_rolls_back_on_failure(self):
+        """_safe_commit should call session.rollback() when session.commit() fails."""
+        from app.jobs.tasks import _safe_commit
+
+        session = MagicMock()
+        session.commit.side_effect = Exception("Commit failed")
+
+        with pytest.raises(Exception, match="Commit failed"):
+            _safe_commit(session)
+
+        session.rollback.assert_called_once()
+
+    def test_completed_commit_failure_rolls_back_and_persists_retry_status(self):
+        """A failed completed commit should be rolled back before retry status is saved."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "pending"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        events = []
+        persisted_status = {}
+        commit_count = 0
+
+        def commit():
+            nonlocal commit_count
+            commit_count += 1
+            events.append("commit")
+            if commit_count == 4:
+                raise Exception("TypeError: Object of type bool_ is not JSON serializable")
+            if commit_count == 5:
+                persisted_status.update(
+                    status=mock_db_job.status,
+                    retry_count=mock_db_job.retry_count,
+                    error_message=mock_db_job.error_message,
+                )
+
+        def rollback():
+            events.append("rollback")
+
+        mock_session.commit.side_effect = commit
+        mock_session.rollback.side_effect = rollback
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", return_value={}), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash"):
+            with pytest.raises(Exception, match="bool_ is not JSON serializable"):
+                process_image(processing_id)
+
+        assert events == [
+            "commit",
+            "commit",
+            "commit",
+            "commit",
+            "rollback",
+            "commit",
+        ]
+        assert persisted_status["status"] == "pending"
+        assert persisted_status["retry_count"] == 1
+        assert persisted_status["error_message"] == (
+            "TypeError: Object of type bool_ is not JSON serializable"
+        )
+
+    def test_process_image_commit_failure_in_handler(self):
+        """When commit fails in the exception handler, rollback is called and exception propagates."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "pending"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        # Make session.commit() raise (simulating JSONB serialization failure)
+        mock_session.commit.side_effect = Exception("Commit failed")
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Processing error")), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash"):
+            with pytest.raises(Exception, match="Commit failed"):
+                process_image(processing_id)
+
+        # rollback should have been called (from _safe_commit in the exception handler)
+        mock_session.rollback.assert_called()
 
 
 # ---- Upload endpoint enqueue integration tests ----
@@ -455,7 +567,11 @@ class TestNoDuplicateEnqueue:
 
 
 class TestRetryConsistency:
-    """Test retry_count and next_retry_at consistency with RQ retry state."""
+    """Test retry_count and next_retry_at consistency.
+
+    Note: RQ 1.x Job API uses retries_left, not retry_count.
+    Retry count is tracked in the database (see TestRetryHandling).
+    """
 
     def test_retry_intervals_configuration(self):
         """Verify retry intervals are configured for exponential backoff."""
@@ -484,74 +600,6 @@ class TestRetryConsistency:
         t2 = _calculate_next_retry(2)
         diff2 = int((t2 - before).total_seconds())
         assert 238 <= diff2 <= 242, f"Expected ~240s, got {diff2}s"
-
-    def test_process_image_syncs_retry_count_from_rq(self):
-        """Task should sync retry_count from RQ job to database."""
-        processing_id = str(uuid.uuid4())
-
-        mock_db_job = MagicMock(spec=ProcessingJob)
-        mock_db_job.id = uuid.UUID(processing_id)
-        mock_db_job.status = "pending"
-
-        mock_session = MagicMock()
-        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
-
-        mock_rq_job = MagicMock()
-        mock_rq_job.retry_count = 1
-
-        mock_storage = MagicMock()
-        img_buf = io.BytesIO()
-        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
-        mock_storage.download.return_value = img_buf.getvalue()
-
-        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
-             patch("app.jobs.tasks.get_current_job", return_value=mock_rq_job), \
-             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
-             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Simulated error")), \
-             patch("app.jobs.tasks.imagehash"), \
-             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
-            with pytest.raises(Exception, match="Simulated error"):
-                process_image(processing_id)
-
-        assert mock_db_job.retry_count == 1
-        assert mock_db_job.status == "pending"
-        assert mock_db_job.next_retry_at is not None
-
-    def test_process_image_failed_when_retries_exhausted(self):
-        """When RQ retry_count >= max_retries, job should be marked failed."""
-        processing_id = str(uuid.uuid4())
-
-        mock_db_job = MagicMock(spec=ProcessingJob)
-        mock_db_job.id = uuid.UUID(processing_id)
-        mock_db_job.status = "processing"
-
-        mock_session = MagicMock()
-        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
-
-        mock_rq_job = MagicMock()
-        mock_rq_job.retry_count = 3
-
-        mock_storage = MagicMock()
-        img_buf = io.BytesIO()
-        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
-        mock_storage.download.return_value = img_buf.getvalue()
-
-        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
-             patch("app.jobs.tasks.get_current_job", return_value=mock_rq_job), \
-             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
-             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Final failure")), \
-             patch("app.jobs.tasks.imagehash"), \
-             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
-            with pytest.raises(Exception, match="Final failure"):
-                process_image(processing_id)
-
-        assert mock_db_job.status == "failed"
-        assert mock_db_job.failed_at is not None
-        assert mock_db_job.next_retry_at is None
 
 
 class TestRetryRecovery:
@@ -656,3 +704,113 @@ class TestPeriodicRecovery:
             # Both should have been called once before loop exits
             mock_pending.assert_called_once()
             mock_stuck.assert_called_once()
+
+
+# ---- Retry handling regression tests ----
+# These tests verify that process_image handles failures without
+# rq_job.retry_count (which doesn't exist in RQ 1.x Job API).
+# Instead, retry_count is tracked in the database.
+
+class TestRetryHandling:
+    """Test retry handling without rq_job.retry_count."""
+
+    def test_process_image_failure_no_rq_job(self):
+        """Task should handle failure when get_current_job() returns None."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "pending"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Simulated error")), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash"):
+            with pytest.raises(Exception, match="Simulated error"):
+                process_image(processing_id)
+
+        # retry_count should be incremented in the database
+        assert mock_db_job.retry_count == 1
+        assert mock_db_job.status == "pending"
+        assert mock_db_job.next_retry_at is not None
+
+    def test_process_image_failure_retries_exhausted(self):
+        """When retry_count >= max_retries, job should be marked failed."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = 3  # Already at 3, next failure makes it 4
+        mock_db_job.max_retries = 3
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Final failure")), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash"):
+            with pytest.raises(Exception, match="Final failure"):
+                process_image(processing_id)
+
+        assert mock_db_job.status == "failed"
+        assert mock_db_job.failed_at is not None
+        assert mock_db_job.next_retry_at is None
+        assert mock_db_job.retry_count == 4
+
+    def test_process_image_retry_increments_count(self):
+        """Each failure should increment retry_count in the database."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "pending"
+        mock_db_job.retry_count = 0
+        mock_db_job.max_retries = 3
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Error 1")), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash"):
+            with pytest.raises(Exception, match="Error 1"):
+                process_image(processing_id)
+
+        assert mock_db_job.retry_count == 1
+        assert mock_db_job.status == "pending"
+        assert mock_db_job.next_retry_at is not None

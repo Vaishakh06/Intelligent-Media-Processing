@@ -5,7 +5,7 @@ import io
 from datetime import datetime, timezone, timedelta
 from uuid import UUID
 
-from rq import get_current_job
+import numpy as np
 
 from app.config import settings
 from app.db.database import get_engine, SessionLocal
@@ -22,11 +22,42 @@ def _get_db_session():
     return SessionLocal(bind=get_engine())
 
 
+def _safe_commit(session):
+    """Commit the session, rolling back on failure so the session stays usable."""
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+
 def _update_heartbeat(session, job: ProcessingJob):
     """Update the worker heartbeat timestamp for a job."""
     job.last_heartbeat_at = datetime.now(timezone.utc)
     session.add(job)
-    session.commit()
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+
+
+def _to_native(obj):
+    """Recursively convert NumPy types to native Python types for JSON serialization."""
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, dict):
+        return {k: _to_native(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_native(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_native(v) for v in obj)
+    return obj
 
 
 def _calculate_next_retry(retry_count: int) -> datetime:
@@ -105,7 +136,7 @@ def _store_phash(session, job: ProcessingJob, phash_str: str):
             "details": {"phash": phash_str},
         }
         session.add(ar)
-    session.commit()
+    _safe_commit(session)
 
 
 def process_image(processing_id: str):
@@ -121,7 +152,6 @@ def process_image(processing_id: str):
     """
     job_id = UUID(processing_id)
     session = _get_db_session()
-    rq_job = get_current_job()
 
     try:
         # Fetch the job from the database
@@ -136,7 +166,7 @@ def process_image(processing_id: str):
         db_job.last_heartbeat_at = datetime.now(timezone.utc)
         db_job.error_message = None
         session.add(db_job)
-        session.commit()
+        _safe_commit(session)
 
         logger.info("Job %s: status -> processing", processing_id)
 
@@ -150,7 +180,7 @@ def process_image(processing_id: str):
             db_job.failed_at = datetime.now(timezone.utc)
             db_job.error_message = f"Storage download failed: {exc}"
             session.add(db_job)
-            session.commit()
+            _safe_commit(session)
             return
 
         # Open image with Pillow
@@ -186,8 +216,8 @@ def process_image(processing_id: str):
             ar = AnalysisResult(
                 job_id=job_id,
                 check_name=check_name,
-                check_result=result,
-                confidence=result.get("confidence"),
+                check_result=_to_native(result),
+                confidence=_to_native(result.get("confidence")),
             )
             session.add(ar)
 
@@ -199,56 +229,56 @@ def process_image(processing_id: str):
         db_job.completed_at = datetime.now(timezone.utc)
         db_job.last_heartbeat_at = datetime.now(timezone.utc)
         session.add(db_job)
-        session.commit()
+        _safe_commit(session)
 
         logger.info("Job %s: status -> completed", processing_id)
 
     except Exception as exc:
-        # Determine retry count from RQ job
-        retry_count = 0
-        if rq_job is not None:
-            retry_count = rq_job.retry_count or 0
+        # Increment database-tracked retry count (RQ Job 1.x uses retries_left,
+        # not retry_count, so we track attempts in the database)
+        db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if db_job:
+            db_job.retry_count = int(db_job.retry_count or 0) + 1
+            retry_count = db_job.retry_count
+            db_job.error_message = str(exc)
+            db_job.last_heartbeat_at = datetime.now(timezone.utc)
 
-        logger.error(
-            "Job %s: processing failed (attempt %d): %s",
-            processing_id,
-            retry_count,
-            exc,
-        )
-        logger.debug("Traceback: %s", traceback.format_exc())
+            logger.error(
+                "Job %s: processing failed (attempt %d): %s",
+                processing_id,
+                retry_count,
+                exc,
+            )
+            logger.debug("Traceback: %s", traceback.format_exc())
 
-        # Update database with failure info
-        try:
-            db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-            if db_job:
-                db_job.retry_count = retry_count
-                db_job.error_message = str(exc)
-                db_job.last_heartbeat_at = datetime.now(timezone.utc)
+            if retry_count > settings.MAX_RETRIES:
+                db_job.status = "failed"
+                db_job.failed_at = datetime.now(timezone.utc)
+                db_job.next_retry_at = None
+                logger.error(
+                    "Job %s: status -> failed (retries exhausted)",
+                    processing_id,
+                )
+            else:
+                db_job.status = "pending"
+                db_job.next_retry_at = _calculate_next_retry(retry_count)
+                logger.info(
+                    "Job %s: status -> pending (retry %d of %d, next in %ds)",
+                    processing_id,
+                    retry_count,
+                    settings.MAX_RETRIES,
+                    int((db_job.next_retry_at - datetime.now(timezone.utc)).total_seconds()),
+                )
 
-                if retry_count >= settings.MAX_RETRIES:
-                    db_job.status = "failed"
-                    db_job.failed_at = datetime.now(timezone.utc)
-                    db_job.next_retry_at = None
-                    logger.error(
-                        "Job %s: status -> failed (retries exhausted)",
-                        processing_id,
-                    )
-                else:
-                    db_job.status = "pending"
-                    db_job.next_retry_at = _calculate_next_retry(retry_count)
-                    logger.info(
-                        "Job %s: status -> pending (retry %d/%d, next in %ds)",
-                        processing_id,
-                        retry_count + 1,
-                        settings.MAX_RETRIES,
-                        int((db_job.next_retry_at - datetime.now(timezone.utc)).total_seconds()),
-                    )
-
-                session.add(db_job)
-                session.commit()
-        except Exception as db_exc:
-            logger.error("Failed to update DB after job error: %s", db_exc)
-            session.rollback()
+            session.add(db_job)
+            _safe_commit(session)
+        else:
+            logger.error(
+                "Job %s: processing failed: %s",
+                processing_id,
+                exc,
+            )
+            logger.debug("Traceback: %s", traceback.format_exc())
 
         # Re-raise so RQ can handle retries via its Retry mechanism
         raise

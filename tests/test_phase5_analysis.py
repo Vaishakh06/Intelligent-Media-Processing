@@ -391,3 +391,102 @@ class TestOCRIntegration:
         assert "details" in result
         assert "method" in result["details"]
         assert "Tesseract" in result["details"]["method"]
+
+
+# =====================================================================
+# NumPy Serialization Regression Tests
+# =====================================================================
+
+class TestNumPySerialization:
+    """Test that NumPy types are converted to native Python types
+    for JSON serialization in analysis results."""
+
+    def test_numpy_bool_conversion(self):
+        """numpy.bool_ should convert to Python bool."""
+        from app.jobs.tasks import _to_native
+        result = _to_native(np.bool_(True))
+        assert result is True
+        assert isinstance(result, bool)
+
+        result = _to_native(np.bool_(False))
+        assert result is False
+        assert isinstance(result, bool)
+
+    def test_numpy_integer_conversion(self):
+        """numpy.integer should convert to Python int."""
+        from app.jobs.tasks import _to_native
+        result = _to_native(np.int32(42))
+        assert result == 42
+        assert isinstance(result, int)
+
+        result = _to_native(np.int64(100))
+        assert result == 100
+        assert isinstance(result, int)
+
+    def test_numpy_float_conversion(self):
+        """numpy.floating should convert to Python float."""
+        from app.jobs.tasks import _to_native
+        result = _to_native(np.float64(3.14))
+        assert result == 3.14
+        assert isinstance(result, float)
+
+        result = _to_native(np.float64(2.718))
+        assert result == 2.718
+        assert isinstance(result, float)
+
+    def test_numpy_array_conversion(self):
+        """numpy.ndarray should convert to Python list."""
+        from app.jobs.tasks import _to_native
+        result = _to_native(np.array([1, 2, 3]))
+        assert result == [1, 2, 3]
+        assert isinstance(result, list)
+
+    def test_numpy_dict_conversion(self):
+        """Dict with NumPy values should convert all values."""
+        from app.jobs.tasks import _to_native
+        result = _to_native({
+            "is_blurry": np.bool_(True),
+            "score": np.float64(0.85),
+            "count": np.int32(5),
+        })
+        assert result == {"is_blurry": True, "score": 0.85, "count": 5}
+        assert isinstance(result["is_blurry"], bool)
+        assert isinstance(result["score"], float)
+        assert isinstance(result["count"], int)
+
+    def test_numpy_nested_dict_conversion(self):
+        """Nested dicts with NumPy values should convert recursively."""
+        from app.jobs.tasks import _to_native
+        result = _to_native({
+            "blur": {
+                "score": np.float64(150.5),
+                "is_blurry": np.bool_(False),
+            },
+            "brightness": np.float32(128.0),
+        })
+        assert result == {
+            "blur": {"score": 150.5, "is_blurry": False},
+            "brightness": 128.0,
+        }
+        assert isinstance(result["blur"]["score"], float)
+        assert isinstance(result["blur"]["is_blurry"], bool)
+        assert isinstance(result["brightness"], float)
+
+    def test_none_preserved(self):
+        """None values should remain None."""
+        from app.jobs.tasks import _to_native
+        result = _to_native(None)
+        assert result is None
+
+        result = _to_native({"score": None, "count": np.int32(3)})
+        assert result == {"score": None, "count": 3}
+        assert result["score"] is None
+
+    def test_plain_types_unchanged(self):
+        """Plain Python types should pass through unchanged."""
+        from app.jobs.tasks import _to_native
+        assert _to_native(42) == 42
+        assert _to_native(3.14) == 3.14
+        assert _to_native("hello") == "hello"
+        assert _to_native(True) is True
+        assert _to_native([1, 2, 3]) == [1, 2, 3]

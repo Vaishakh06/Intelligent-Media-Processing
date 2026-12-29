@@ -282,10 +282,23 @@ async def get_job_results(
             },
         )
 
+    # If this job is an exact duplicate of another job, return the
+    # original job's analysis results instead (same structured output,
+    # but processing_id stays as the requested duplicate ID).
+    results_job_id = job.id
+    duplicate_rel = (
+        db.query(DuplicateRelationship)
+        .filter(DuplicateRelationship.job_id == job.id)
+        .filter(DuplicateRelationship.duplicate_type == "exact")
+        .first()
+    )
+    if duplicate_rel is not None:
+        results_job_id = duplicate_rel.duplicate_job_id
+
     # Fetch all analysis results
     results = (
         db.query(AnalysisResult)
-        .filter(AnalysisResult.job_id == job.id)
+        .filter(AnalysisResult.job_id == results_job_id)
         .all()
     )
 

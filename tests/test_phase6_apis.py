@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.main import app
 from app.api.dependencies import get_db_session, get_storage_client
 from app.core.storage import StorageClient
-from app.db.models import ProcessingJob, AnalysisResult
+from app.db.models import ProcessingJob, AnalysisResult, DuplicateRelationship
 
 
 # ---- Fixtures ----
@@ -305,6 +305,74 @@ class TestResultsEndpoint:
         assert data["status"] == "completed"
         assert data["checks"] == {}
         assert data["summary"]["total_checks"] == 0
+
+
+class TestDuplicateResults:
+    """Test that duplicate jobs return the original job's analysis results."""
+
+    def test_results_duplicate_job_returns_original_results(
+        self, client, mock_db_session, mock_storage_client, override_deps
+    ):
+        """Test results endpoint returns original job's checks for a duplicate job."""
+        duplicate_job_id = uuid.uuid4()
+        original_job_id = uuid.uuid4()
+
+        # Mock the duplicate job (requested)
+        mock_job = MagicMock(spec=ProcessingJob)
+        mock_job.id = duplicate_job_id
+        mock_job.status = "completed"
+
+        # Mock the duplicate relationship pointing to the original job
+        mock_dup_rel = MagicMock(spec=DuplicateRelationship)
+        mock_dup_rel.duplicate_job_id = original_job_id
+
+        # Mock analysis results from the original job
+        mock_ar1 = MagicMock(spec=AnalysisResult)
+        mock_ar1.check_name = "blur"
+        mock_ar1.check_result = {
+            "outcome": "sharp",
+            "score": 150.5,
+            "is_blurry": False,
+            "details": {"method": "Laplacian variance", "threshold": 100.0},
+        }
+        mock_ar1.confidence = 0.85
+
+        mock_ar2 = MagicMock(spec=AnalysisResult)
+        mock_ar2.check_name = "dimensions"
+        mock_ar2.check_result = {
+            "outcome": "valid",
+            "score": None,
+            "is_valid": True,
+            "details": {"width": 400, "height": 300, "format": "JPEG"},
+        }
+        mock_ar2.confidence = 0.95
+
+        # Chain 1: query(ProcessingJob).filter(...).first() → mock_job (completed duplicate)
+        mock_db_session.query.return_value.filter.return_value.first.return_value = mock_job
+
+        # Chain 2: query(DuplicateRelationship).filter(...).filter(...).first() → mock_dup_rel
+        mock_db_session.query.return_value.filter.return_value.filter.return_value.first.return_value = mock_dup_rel
+
+        # Chain 3: query(AnalysisResult).filter(...).all() → original job's results
+        mock_db_session.query.return_value.filter.return_value.all.return_value = [
+            mock_ar1,
+            mock_ar2,
+        ]
+
+        response = client.get(f"/api/results/{duplicate_job_id}")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        # processing_id stays as the requested duplicate ID
+        assert data["processing_id"] == str(duplicate_job_id)
+        assert data["status"] == "completed"
+        assert "blur" in data["checks"]
+        assert "dimensions" in data["checks"]
+        assert data["checks"]["blur"]["outcome"] == "sharp"
+        assert data["checks"]["blur"]["confidence"] == 0.85
+        assert data["checks"]["dimensions"]["outcome"] == "valid"
+        assert data["summary"]["total_checks"] == 2
+        assert data["summary"]["completed_checks"] == 2
+        assert data["summary"]["failed_checks"] == 0
 
 
 # =====================================================================

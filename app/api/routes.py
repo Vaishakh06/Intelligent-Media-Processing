@@ -16,7 +16,7 @@ from app.api.schemas import (
 from app.core.storage import StorageClient, compute_sha256, generate_storage_path
 from app.config import settings
 from app.db.models import ProcessingJob, AnalysisResult, DuplicateRelationship
-from app.jobs.queue import enqueue_job_safe
+from app.jobs.rq_queue import enqueue_job_safe
 
 logger = logging.getLogger(__name__)
 

@@ -11,7 +11,7 @@ from app.config import settings
 from app.db.database import get_engine, SessionLocal
 from app.db.models import ProcessingJob, AnalysisResult
 from app.core.storage import StorageClient, StorageError
-from app.jobs.queue import get_retry_intervals
+from app.jobs.rq_queue import get_retry_intervals
 from app.analysis.checks import run_all_checks
 import imagehash
 

@@ -14,7 +14,7 @@ from app.main import app
 from app.api.dependencies import get_db_session, get_storage_client
 from app.core.storage import StorageClient, StorageError
 from app.db.models import ProcessingJob, DuplicateRelationship
-from app.jobs.queue import enqueue_job_safe
+from app.jobs.rq_queue import enqueue_job_safe
 
 
 # ---- Fixtures ----

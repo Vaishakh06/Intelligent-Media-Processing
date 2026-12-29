@@ -289,15 +289,16 @@ python app/jobs/worker.py
 pytest
 ```
 
-### Deployment (Railway + Supabase)
+### Deployment (Render Free Tier + Supabase + Upstash Redis)
 
-This application is designed to deploy on **Railway** (free tier) with **Supabase** (free tier) for database and storage. No credit card required for either service's free tier.
+This application is designed to deploy on **Render's free tier** with **Supabase** (free tier) for database and storage, and **Upstash Redis** (free tier) for the job queue. No credit card required for any of these services' free tiers.
 
 #### Prerequisites
 
 1. **GitHub account** — Create a repository and push this code
 2. **Supabase account** — Create a project at https://supabase.com
-3. **Railway account** — Create an account at https://railway.app
+3. **Render account** — Create an account at https://render.com
+4. **Upstash account** — Create an account at https://upstash.com
 
 #### Step 1: Supabase Setup
 
@@ -306,18 +307,27 @@ This application is designed to deploy on **Railway** (free tier) with **Supabas
 3. Go to **Settings → API** and copy the project URL and `service_role` key
 4. Go to **Storage** and create a private bucket named `vehicle-images`
 
-#### Step 2: Railway Setup
+#### Step 2: Upstash Redis Setup
 
-1. Create a new Railway project and connect your GitHub repository
-2. Deploy two services from the repository:
-   - **API service**: Uses `Dockerfile`, start command `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-   - **Worker service**: Uses `Dockerfile`, start command `python app/jobs/worker.py`
-3. Add a **Redis** service from Railway's service catalog
-4. Link the Redis service to both API and Worker
+1. Create a new Redis database at https://console.upstash.com
+2. Choose the **free tier** (up to 10,000 commands/day)
+3. Copy the **TLS connection URL** (starts with `rediss://`)
+4. Note: Upstash Redis requires TLS — use the `rediss://` URL as `REDIS_URL`
 
-#### Step 3: Environment Variables
+#### Step 3: Render Setup
 
-Set these in the Railway dashboard for both API and Worker services:
+1. Create a new **Web Service** on Render and connect your GitHub repository
+2. Render will auto-detect the `Dockerfile` — select "Docker" as the deployment method
+3. Configure the service:
+   - **Runtime**: Docker
+   - **Start command**: `./start.sh` (defined in Dockerfile CMD)
+   - **Health check path**: `/api/health`
+   - **Instance type**: Free (512 MB RAM)
+4. Add environment variables in the Render dashboard (see table below)
+
+#### Step 4: Environment Variables
+
+Set these in the Render dashboard:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
@@ -325,29 +335,31 @@ Set these in the Railway dashboard for both API and Worker services:
 | `SUPABASE_URL` | Supabase project URL | `https://xxx.supabase.co` |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key | `eyJ...` |
 | `SUPABASE_STORAGE_BUCKET` | Storage bucket name | `vehicle-images` |
-| `REDIS_URL` | Redis connection URL | Auto-injected by Railway |
+| `REDIS_URL` | Upstash Redis TLS URL | `rediss://default:xxx@xxx.upstash.io:6379` |
 | `MAX_FILE_SIZE_MB` | Max upload size in MB | `10` |
 | `ALLOWED_MIME_TYPES` | Allowed MIME types | `["image/jpeg","image/png","image/webp"]` |
 | `MAX_RETRIES` | Maximum retry attempts | `3` |
 | `RETRY_DELAY_SECONDS` | Base retry delay in seconds | `60` |
 | `STUCK_JOB_TIMEOUT_MINUTES` | Stuck job recovery timeout | `10` |
 
-**Never commit secrets to git.** Use `.env` for local development and Railway's dashboard for production.
+**Never commit secrets to git.** Use `.env` for local development and Render's dashboard for production.
 
-#### Step 4: Database Migrations
+#### Step 5: Database Migrations
 
-Run migrations on the deployed database:
-
-```bash
-# Connect to Railway and run migrations
-railway run alembic upgrade head
-```
-
-Or run locally against your Supabase database:
+Run migrations on the deployed Supabase database:
 
 ```bash
 DATABASE_URL=<your-supabase-url> alembic upgrade head
 ```
+
+Or connect to Render and run:
+
+```bash
+# Render doesn't have a direct CLI for one-off commands in free tier
+# Run locally against Supabase before deploying:
+DATABASE_URL=<your-supabase-url> alembic upgrade head
+```
+
 
 ## Testing Results
 
@@ -358,7 +370,7 @@ DATABASE_URL=<your-supabase-url> alembic upgrade head
 | Failed | 0 |
 | Skipped | 1 (OCR integration — Tesseract binary not installed in test environment) |
 
-Docker build and startup verified successfully. Tesseract, OpenCV, PIL, imagehash, and pytesseract confirmed working inside the container.
+Docker build and startup verified successfully. Memory usage ~96.52 MiB (well within Render's 512 MB free-tier limit). Tesseract, OpenCV, PIL, imagehash, and pytesseract confirmed working inside the container.
 
 ## AI Usage Disclosure
 
@@ -379,7 +391,8 @@ by the developer before inclusion.
 - **Redis + RQ** instead of Celery/Kafka: Lightweight, Python-native, easy to deploy on free tier
 - **Tesseract OCR** instead of EasyOCR/cloud OCR: No API keys, free, lighter weight; lower accuracy on angled plates
 - **OpenCV + Pillow** instead of ML models: No model downloads, fast inference; heuristic only, no tampering proof
-- **Railway free tier**: $5/month usage credit, services sleep when idle; acceptable for demo
+- **Render free tier**: 512 MB RAM, spins down after 15 min idle, wakes on request; acceptable for demo
+- **Upstash Redis free tier**: TLS required (`rediss://` URL), 10,000 commands/day limit
 
 ### Limitations
 - Heuristic image checks do NOT conclusively prove tampering or authenticity

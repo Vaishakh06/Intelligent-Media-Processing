@@ -15,8 +15,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+COPY start.sh .
+RUN chmod +x start.sh
+
 # Expose API port
 EXPOSE 8000
 
-# Default command runs the API; override for worker service
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Production entrypoint: runs FastAPI + RQ worker together
+CMD ["./start.sh"]

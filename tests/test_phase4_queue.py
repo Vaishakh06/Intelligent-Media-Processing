@@ -17,7 +17,7 @@ from app.main import app
 from app.api.dependencies import get_db_session, get_storage_client
 from app.core.storage import StorageClient, StorageError
 from app.db.models import ProcessingJob, DuplicateRelationship
-from app.jobs.queue import (
+from app.jobs.rq_queue import (
     enqueue_job,
     enqueue_job_safe,
     recover_pending_jobs,
@@ -78,7 +78,7 @@ def _make_jpeg_bytes(size_kb: int = 10) -> bytes:
 class TestQueueEnqueue:
     def test_enqueue_job_success(self):
         """Test successful enqueue to Redis queue."""
-        with patch("app.jobs.queue.get_queue") as mock_get_queue:
+        with patch("app.jobs.rq_queue.get_queue") as mock_get_queue:
             mock_queue = MagicMock()
             mock_rq_job = MagicMock()
             mock_rq_job.id = "rq-job-123"
@@ -91,7 +91,7 @@ class TestQueueEnqueue:
 
     def test_enqueue_job_failure(self):
         """Test enqueue failure returns None (Redis down)."""
-        with patch("app.jobs.queue.get_queue") as mock_get_queue:
+        with patch("app.jobs.rq_queue.get_queue") as mock_get_queue:
             mock_queue = MagicMock()
             mock_queue.enqueue.side_effect = Exception("Redis connection failed")
             mock_get_queue.return_value = mock_queue
@@ -121,9 +121,9 @@ class TestRecoverPendingJobs:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job", return_value="rq-job-id") as mock_enqueue:
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job", return_value="rq-job-id") as mock_enqueue:
             result = recover_pending_jobs()
             assert len(result) == 2
             assert mock_enqueue.call_count == 2
@@ -143,9 +143,9 @@ class TestRecoverPendingJobs:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job", return_value=None):
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job", return_value=None):
             result = recover_pending_jobs()
             assert len(result) == 0
 
@@ -171,8 +171,8 @@ class TestRecoverStuckJobs:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session):
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session):
             result = recover_stuck_jobs(timeout_minutes=10)
             assert len(result) == 1
             assert result[0] == str(stuck_job.id)
@@ -197,8 +197,8 @@ class TestRecoverStuckJobs:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session):
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session):
             result = recover_stuck_jobs(timeout_minutes=10)
             assert len(result) == 1
 
@@ -402,9 +402,9 @@ class TestNoDuplicateEnqueue:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job", return_value="new-rq-job") as mock_enqueue:
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job", return_value="new-rq-job") as mock_enqueue:
             result = recover_pending_jobs()
 
             # Only the job without rq_job_id should be re-enqueued
@@ -425,8 +425,8 @@ class TestNoDuplicateEnqueue:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.get_engine", return_value=mock_engine):
+        with patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.get_engine", return_value=mock_engine):
             result = enqueue_job_safe(processing_id)
             assert result == existing_rq_id  # Returns existing ID, doesn't re-enqueue
 
@@ -446,9 +446,9 @@ class TestNoDuplicateEnqueue:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job") as mock_enqueue:
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job") as mock_enqueue:
             result = recover_pending_jobs()
             assert len(result) == 0
             mock_enqueue.assert_not_called()
@@ -459,7 +459,7 @@ class TestRetryConsistency:
 
     def test_retry_intervals_configuration(self):
         """Verify retry intervals are configured for exponential backoff."""
-        from app.jobs.queue import get_retry_intervals
+        from app.jobs.rq_queue import get_retry_intervals
         intervals = get_retry_intervals()
         assert intervals == [60, 120, 240]
         assert len(intervals) == settings.MAX_RETRIES
@@ -596,9 +596,9 @@ class TestRetryRecovery:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job", return_value="rq-job-new") as mock_enqueue:
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job", return_value="rq-job-new") as mock_enqueue:
             result = recover_jobs_ready_for_retry()
 
             # Only the due job should be re-enqueued
@@ -625,9 +625,9 @@ class TestRetryRecovery:
 
         mock_engine = MagicMock()
 
-        with patch("app.jobs.queue.get_engine", return_value=mock_engine), \
-             patch("app.jobs.queue.SessionLocal", return_value=mock_session), \
-             patch("app.jobs.queue.enqueue_job") as mock_enqueue:
+        with patch("app.jobs.rq_queue.get_engine", return_value=mock_engine), \
+             patch("app.jobs.rq_queue.SessionLocal", return_value=mock_session), \
+             patch("app.jobs.rq_queue.enqueue_job") as mock_enqueue:
             result = recover_jobs_ready_for_retry()
             assert len(result) == 0
             mock_enqueue.assert_not_called()
@@ -640,7 +640,7 @@ class TestPeriodicRecovery:
 
     def test_periodic_recovery_runs_stuck_job_recovery(self):
         """Periodic recovery should call both recover_pending_jobs and recover_stuck_jobs."""
-        from app.jobs.queue import start_periodic_recovery
+        from app.jobs.rq_queue import start_periodic_recovery
 
         stop_event = threading.Event()
 
@@ -649,8 +649,8 @@ class TestPeriodicRecovery:
             stop_event.set()
             return True
 
-        with patch("app.jobs.queue.recover_pending_jobs", return_value=[]) as mock_pending, \
-             patch("app.jobs.queue.recover_stuck_jobs", return_value=["job-1"]) as mock_stuck, \
+        with patch("app.jobs.rq_queue.recover_pending_jobs", return_value=[]) as mock_pending, \
+             patch("app.jobs.rq_queue.recover_stuck_jobs", return_value=["job-1"]) as mock_stuck, \
              patch.object(stop_event, "wait", side_effect=wait_and_stop):
             start_periodic_recovery(stop_event)
             # Both should have been called once before loop exits

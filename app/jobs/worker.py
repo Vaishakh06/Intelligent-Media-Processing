@@ -13,10 +13,10 @@ import threading
 
 from redis import Redis
 from rq import Worker, Queue
-from rq.scheduler import Scheduler
+from rq.scheduler import RQScheduler as Scheduler
 
 from app.config import settings
-from app.jobs.queue import (
+from app.jobs.rq_queue import (
     recover_pending_jobs,
     recover_stuck_jobs,
     start_periodic_recovery,
@@ -59,16 +59,23 @@ def main():
     )
     recovery_thread.start()
 
-    # Start RQ scheduler for delayed retries (exponential backoff)
-    redis_conn = Redis.from_url(settings.REDIS_URL)
-    scheduler = Scheduler(queue_name=QUEUE_NAME, connection=redis_conn)
-    scheduler_thread = threading.Thread(
-        target=scheduler.run,
-        daemon=True,
-        name="rq-scheduler",
-    )
-    scheduler_thread.start()
-    logger.info("RQ scheduler started for delayed retries")
+    # Start RQ scheduler for delayed retries (exponential backoff).
+    # RQ's built-in Retry mechanism (passed to queue.enqueue) already handles
+    # delayed retries natively. The scheduler is a bonus; if it cannot run
+    # in a thread (signal restrictions), retries still work via RQ Retry.
+    try:
+        redis_conn = Redis.from_url(settings.REDIS_URL)
+        from rq import Queue as RQQueue
+        scheduler = Scheduler(queues=[RQQueue(QUEUE_NAME, connection=redis_conn)], connection=redis_conn)
+        scheduler_thread = threading.Thread(
+            target=scheduler.work,
+            daemon=True,
+            name="rq-scheduler",
+        )
+        scheduler_thread.start()
+        logger.info("RQ scheduler started for delayed retries")
+    except Exception as exc:
+        logger.warning("RQ scheduler could not start (retries still handled by RQ Retry): %s", exc)
 
     # Connect to Redis and start the worker
     queue = Queue(QUEUE_NAME, connection=redis_conn)

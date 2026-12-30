@@ -1,0 +1,98 @@
+{
+  "processing_id": "d11f4464-6e77-45a4-971c-3ab0cedc36e2",
+  "status": "completed",
+  "checks": {
+    "ocr": {
+      "check_name": "ocr",
+      "outcome": "no_text",
+      "score": null,
+      "confidence": 0,
+      "details": {
+        "method": "Tesseract OCR (psm 7, alphanumeric whitelist, upscaled 2x)",
+        "limitation": "OCR accuracy depends on image quality, plate angle, resolution, and lighting",
+        "text_length": 0,
+        "avg_confidence": 0,
+        "extracted_text": null
+      }
+    },
+    "plate_validation": {
+      "check_name": "plate_validation",
+      "outcome": "no_text",
+      "score": null,
+      "confidence": 0,
+      "details": {
+        "pattern": "AA DD AA DDDD",
+        "limitation": "Format validation only - does not prove registration authenticity",
+        "extracted_text": null
+      }
+    },
+    "duplicate_exact": {
+      "check_name": "duplicate_exact",
+      "outcome": "unique",
+      "score": null,
+      "confidence": 1,
+      "details": {
+        "hash": "2234aeabbe35f99d8eed39ad05cbb7f77ac483fdf47ea1697cb4ad8b711b0484",
+        "method": "SHA-256 hash comparison",
+        "limitation": "Only detects byte-identical duplicates",
+        "compared_against": 0
+      }
+    },
+    "duplicate_similar": {
+      "check_name": "duplicate_similar",
+      "outcome": "no_comparison",
+      "score": null,
+      "confidence": 0,
+      "details": {
+        "phash": "0f1f3f7f01018f1f",
+        "method": "Perceptual hashing (average_hash)",
+        "limitation": "No existing images to compare against",
+        "compared_against": 0
+      }
+    },
+    "blur": {
+      "check_name": "blur",
+      "outcome": "sharp",
+      "score": 1928.16,
+      "confidence": 0.8,
+      "details": {
+        "method": "Laplacian variance",
+        "threshold": 100,
+        "limitation": "Cannot distinguish motion blur from defocus blur"
+      }
+    },
+    "brightness": {
+      "check_name": "brightness",
+      "outcome": "normal",
+      "score": 116.71,
+      "confidence": 0.85,
+      "details": {
+        "scale": "0-255",
+        "method": "Mean grayscale intensity",
+        "limitation": "Legitimate night photos may be flagged as low light",
+        "low_light_threshold": 60,
+        "overexposed_threshold": 240
+      }
+    },
+    "dimensions": {
+      "check_name": "dimensions",
+      "outcome": "valid",
+      "score": null,
+      "confidence": 0.95,
+      "details": {
+        "width": 720,
+        "format": "JPEG",
+        "height": 1280,
+        "issues": [],
+        "max_dimension": 5000,
+        "min_dimension": 300
+      }
+    }
+  },
+  "summary": {
+    "message": "Analysis completed",
+    "total_checks": 7,
+    "completed_checks": 7,
+    "failed_checks": 0
+  }
+}

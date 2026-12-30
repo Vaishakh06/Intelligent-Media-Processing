@@ -1,0 +1,101 @@
+{
+  "processing_id": "0e950cd1-727d-4ef7-8c62-98a831a16467",
+  "status": "completed",
+  "checks": {
+    "blur": {
+      "check_name": "blur",
+      "outcome": "sharp",
+      "score": 743.51,
+      "confidence": 0.8,
+      "details": {
+        "method": "Laplacian variance",
+        "threshold": 100,
+        "limitation": "Cannot distinguish motion blur from defocus blur"
+      }
+    },
+    "brightness": {
+      "check_name": "brightness",
+      "outcome": "normal",
+      "score": 106.83,
+      "confidence": 0.85,
+      "details": {
+        "scale": "0-255",
+        "method": "Mean grayscale intensity",
+        "limitation": "Legitimate night photos may be flagged as low light",
+        "low_light_threshold": 60,
+        "overexposed_threshold": 240
+      }
+    },
+    "dimensions": {
+      "check_name": "dimensions",
+      "outcome": "valid",
+      "score": null,
+      "confidence": 0.95,
+      "details": {
+        "width": 720,
+        "format": "JPEG",
+        "height": 1280,
+        "issues": [],
+        "max_dimension": 5000,
+        "min_dimension": 300
+      }
+    },
+    "ocr": {
+      "check_name": "ocr",
+      "outcome": "no_text",
+      "score": null,
+      "confidence": 0,
+      "details": {
+        "method": "Tesseract OCR (psm 7, alphanumeric whitelist, upscaled 2x)",
+        "limitation": "OCR accuracy depends on image quality, plate angle, resolution, and lighting",
+        "text_length": 0,
+        "avg_confidence": 0,
+        "extracted_text": null
+      }
+    },
+    "plate_validation": {
+      "check_name": "plate_validation",
+      "outcome": "no_text",
+      "score": null,
+      "confidence": 0,
+      "details": {
+        "pattern": "AA DD AA DDDD",
+        "limitation": "Format validation only - does not prove registration authenticity",
+        "extracted_text": null
+      }
+    },
+    "duplicate_exact": {
+      "check_name": "duplicate_exact",
+      "outcome": "unique",
+      "score": null,
+      "confidence": 1,
+      "details": {
+        "hash": "6162a021262914d6faac3aa7647bad03029f42c063a63cd84627f9e096affa49",
+        "method": "SHA-256 hash comparison",
+        "limitation": "Only detects byte-identical duplicates",
+        "compared_against": 7
+      }
+    },
+    "duplicate_similar": {
+      "check_name": "duplicate_similar",
+      "outcome": "visually_unique",
+      "score": 0.562,
+      "confidence": 0.8,
+      "details": {
+        "phash": "7ffcfcfc80000000",
+        "method": "Perceptual hashing (average_hash, 64-bit)",
+        "threshold": 10,
+        "limitation": "Resized or heavily re-compressed images may not be detected. Visual similarity does not imply the same vehicle or scene.",
+        "compared_against": 6,
+        "similarity_score": 0.562,
+        "min_hamming_distance": 28
+      }
+    }
+  },
+  "summary": {
+    "message": "Analysis completed",
+    "total_checks": 7,
+    "completed_checks": 7,
+    "failed_checks": 0
+  }
+}

@@ -236,49 +236,63 @@ def process_image(processing_id: str):
     except Exception as exc:
         # Increment database-tracked retry count (RQ Job 1.x uses retries_left,
         # not retry_count, so we track attempts in the database)
-        db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-        if db_job:
-            db_job.retry_count = int(db_job.retry_count or 0) + 1
-            retry_count = db_job.retry_count
-            db_job.error_message = str(exc)
-            db_job.last_heartbeat_at = datetime.now(timezone.utc)
+        try:
+            db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+            if db_job:
+                db_job.retry_count = int(db_job.retry_count or 0) + 1
+                retry_count = db_job.retry_count
+                db_job.error_message = str(exc)
+                db_job.last_heartbeat_at = datetime.now(timezone.utc)
 
-            logger.error(
-                "Job %s: processing failed (attempt %d): %s",
-                processing_id,
-                retry_count,
-                exc,
-            )
-            logger.debug("Traceback: %s", traceback.format_exc())
-
-            if retry_count > settings.MAX_RETRIES:
-                db_job.status = "failed"
-                db_job.failed_at = datetime.now(timezone.utc)
-                db_job.next_retry_at = None
                 logger.error(
-                    "Job %s: status -> failed (retries exhausted)",
-                    processing_id,
-                )
-            else:
-                db_job.status = "pending"
-                db_job.next_retry_at = _calculate_next_retry(retry_count)
-                logger.info(
-                    "Job %s: status -> pending (retry %d of %d, next in %ds)",
+                    "Job %s: processing failed (attempt %d): %s",
                     processing_id,
                     retry_count,
-                    settings.MAX_RETRIES,
-                    int((db_job.next_retry_at - datetime.now(timezone.utc)).total_seconds()),
+                    exc,
                 )
+                logger.debug("Traceback: %s", traceback.format_exc())
 
-            session.add(db_job)
-            _safe_commit(session)
-        else:
+                if retry_count > settings.MAX_RETRIES:
+                    db_job.status = "failed"
+                    db_job.failed_at = datetime.now(timezone.utc)
+                    db_job.next_retry_at = None
+                    logger.error(
+                        "Job %s: status -> failed (retries exhausted)",
+                        processing_id,
+                    )
+                else:
+                    db_job.status = "pending"
+                    db_job.next_retry_at = _calculate_next_retry(retry_count)
+                    logger.info(
+                        "Job %s: status -> pending (retry %d of %d, next in %ds)",
+                        processing_id,
+                        retry_count,
+                        settings.MAX_RETRIES,
+                        int((db_job.next_retry_at - datetime.now(timezone.utc)).total_seconds()),
+                    )
+
+                session.add(db_job)
+                _safe_commit(session)
+            else:
+                logger.error(
+                    "Job %s: processing failed: %s",
+                    processing_id,
+                    exc,
+                )
+                logger.debug("Traceback: %s", traceback.format_exc())
+        except Exception as db_exc:
+            # DB operation failed during error handling - session may be
+            # compromised (e.g., SSL connection terminated). Roll back and
+            # log, then re-raise so RQ can still handle retries.
             logger.error(
-                "Job %s: processing failed: %s",
+                "Job %s: failed to update job status after error: %s",
                 processing_id,
-                exc,
+                db_exc,
             )
-            logger.debug("Traceback: %s", traceback.format_exc())
+            try:
+                session.rollback()
+            except Exception:
+                pass
 
         # Re-raise so RQ can handle retries via its Retry mechanism
         raise

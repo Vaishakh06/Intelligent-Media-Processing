@@ -6,6 +6,9 @@ import uuid
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone, timedelta
 
+import psycopg2
+import pytest
+from fastapi.testclient import TestClient
 from PIL import Image as PILImage
 
 import pytest
@@ -430,8 +433,81 @@ class TestTransactionRecovery:
         # rollback should have been called (from _safe_commit in the exception handler)
         mock_session.rollback.assert_called()
 
+    def test_store_phash_ssl_error_propagates_with_rollback(self):
+        """When _store_phash() raises SSL EOF during its SELECT query,
+        the exception handler rolls back and re-raises the original error.
+        """
+        processing_id = str(uuid.uuid4())
 
-# ---- Upload endpoint enqueue integration tests ----
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+    def test_store_phash_ssl_error_propagates_with_rollback(self):
+        """When _store_phash() raises SSL EOF during its SELECT query,
+        the exception handler tries to update job status, the session query
+        also fails (PendingRollbackError), rollback is called, and the
+        original SSL error propagates.
+        """
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        mock_session = MagicMock()
+
+        # First query() call (fetching the job at line 158) succeeds;
+        # subsequent calls (exception handler at line 240) raise SSL EOF
+        call_count = [0]
+
+        def query_side_effect(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                mock_query = MagicMock()
+                mock_query.filter.return_value.first.return_value = mock_db_job
+                return mock_query
+            else:
+                raise psycopg2.OperationalError("SSL SYSCALL error: EOF detected")
+
+        mock_session.query.side_effect = query_side_effect
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        # _store_phash() raises SSL EOF during its SELECT query
+        mock_store_phash = MagicMock(side_effect=psycopg2.OperationalError(
+            "SSL SYSCALL error: EOF detected"
+        ))
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", return_value={}), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
+             patch("app.jobs.tasks._store_phash", mock_store_phash):
+            with pytest.raises(Exception, match="SSL SYSCALL error: EOF detected"):
+                process_image(processing_id)
+
+        # rollback should have been called (from inner except in exception handler)
+        mock_session.rollback.assert_called()
 
 class TestUploadEnqueueIntegration:
     def test_upload_enqueues_job(self, client, mock_db_session, mock_storage_client, override_deps):

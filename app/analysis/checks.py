@@ -238,32 +238,60 @@ def check_ocr(image: Image.Image) -> dict:
         # Convert PIL to OpenCV format for preprocessing
         cv_image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
-        # Preprocess: convert to grayscale, apply threshold for better OCR
+        # Preprocess: convert to grayscale
         gray = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
 
-        # Use Tesseract with single-line mode (plates are typically single line)
-        custom_config = r"--oem 3 --psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-        text = pytesseract.image_to_string(gray, config=custom_config).strip()
+        # Upscale image 2x to improve OCR on small plate regions
+        upscaled = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
 
-        # Get OCR confidence data
-        data = pytesseract.image_to_data(gray, config=custom_config, output_type=pytesseract.Output.DICT)
-        confidences = [int(c) for c in data["conf"] if int(c) > 0]
-        avg_confidence = sum(confidences) / len(confidences) / 100.0 if confidences else 0.0
+        # Contrast enhancement
+        enhanced = cv2.equalizeHist(upscaled)
+
+        # Try multiple PSM modes and select the best result
+        whitelist = r"-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        results = []
+
+        for psm in [6, 7, 11]:
+            custom_config = f"--oem 3 --psm {psm} {whitelist}"
+            text = pytesseract.image_to_string(enhanced, config=custom_config).strip()
+            data = pytesseract.image_to_data(enhanced, config=custom_config, output_type=pytesseract.Output.DICT)
+            confidences = [int(c) for c in data["conf"] if int(c) > 0]
+            avg_confidence = sum(confidences) / len(confidences) / 100.0 if confidences else 0.0
+
+            results.append({
+                "psm": psm,
+                "text": text,
+                "confidence": avg_confidence,
+                "text_length": len(text),
+            })
+
+        # Select best result: prioritize non-empty text, then highest confidence
+        best = None
+        for r in results:
+            if r["text"]:
+                if best is None or r["confidence"] > best["confidence"]:
+                    best = r
+
+        if best is None:
+            # No text found with any PSM mode; use PSM 7 result as baseline
+            best = results[1]  # PSM 7 result
+
+        text = best["text"].strip()
+        confidence = best["confidence"]
 
         outcome = "text_found" if text else "no_text"
-        confidence = round(avg_confidence, 2)
 
         return {
             "check_name": "ocr",
             "outcome": outcome,
             "score": None,
             "is_blurry": None,
-            "confidence": confidence,
+            "confidence": round(confidence, 2),
             "details": {
                 "extracted_text": text if text else None,
                 "text_length": len(text),
-                "avg_confidence": round(avg_confidence, 2),
-                "method": "Tesseract OCR (psm 7, alphanumeric whitelist)",
+                "avg_confidence": round(confidence, 2),
+                "method": "Tesseract OCR (psm 6/7/11, alphanumeric whitelist, upscaled 2x)",
                 "limitation": "OCR accuracy depends on image quality, plate angle, resolution, and lighting",
             },
         }

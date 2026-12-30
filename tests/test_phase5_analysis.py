@@ -173,17 +173,20 @@ class TestOCRCheck:
     def test_no_text_image(self):
         """An image with no text should return no_text outcome."""
         img = _create_test_image(400, 300)
+        # All three PSM modes return empty text
         with patch("app.analysis.checks.pytesseract.image_to_string", return_value=""), \
              patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["-1", "-1"]}):
             result = check_ocr(img)
         assert result["check_name"] == "ocr"
-        assert result["outcome"] in ("text_found", "no_text")
+        assert result["outcome"] == "no_text"
         assert "details" in result
-        assert "extracted_text" in result["details"]
+        assert result["details"]["extracted_text"] is None
+        assert result["details"]["text_length"] == 0
 
     def test_ocr_structure(self):
         """OCR result should have all required fields."""
         img = _create_test_image(400, 300)
+        # All three PSM modes return "MH12DE1234" with confidence
         with patch("app.analysis.checks.pytesseract.image_to_string", return_value="MH12DE1234"), \
              patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["85", "90", "-1"]}):
             result = check_ocr(img)
@@ -193,6 +196,59 @@ class TestOCRCheck:
         assert "method" in result["details"]
         assert "limitation" in result["details"]
         assert result["details"]["extracted_text"] == "MH12DE1234"
+        assert result["outcome"] == "text_found"
+
+    def test_ocr_psm_selection(self):
+        """PSM selection should prefer non-empty text with highest confidence."""
+        img = _create_test_image(400, 300)
+
+        # PSM 6 returns empty, PSM 7 returns "MH12DE1234" with low confidence,
+        # PSM 11 returns "MH12DE1234" with high confidence → PSM 11 should win
+        string_values = ["", "MH12DE1234", "MH12DE1234"]
+        conf_values = [
+            {"conf": ["-1", "-1"]},
+            {"conf": ["50", "60", "-1"]},
+            {"conf": ["85", "90", "-1"]},
+        ]
+
+        with patch("app.analysis.checks.pytesseract.image_to_string", side_effect=string_values), \
+             patch("app.analysis.checks.pytesseract.image_to_data", side_effect=conf_values):
+            result = check_ocr(img)
+
+        assert result["check_name"] == "ocr"
+        assert result["outcome"] == "text_found"
+        assert result["details"]["extracted_text"] == "MH12DE1234"
+        assert result["details"]["avg_confidence"] == 0.88  # PSM 11's confidence: (85+90)/2/100 = 0.875 -> 0.88
+
+    def test_ocr_psm_first_non_empty(self):
+        """If multiple PSM modes return text, highest confidence wins."""
+        img = _create_test_image(400, 300)
+
+        # PSM 6 returns "ABC123" with 50% confidence, PSM 7 returns "ABC123" with 90% confidence
+        string_values = ["ABC123", "ABC123", ""]
+        conf_values = [
+            {"conf": ["50", "-1"]},
+            {"conf": ["90", "-1"]},
+            {"conf": ["-1", "-1"]},
+        ]
+
+        with patch("app.analysis.checks.pytesseract.image_to_string", side_effect=string_values), \
+             patch("app.analysis.checks.pytesseract.image_to_data", side_effect=conf_values):
+            result = check_ocr(img)
+
+        assert result["check_name"] == "ocr"
+        assert result["outcome"] == "text_found"
+        assert result["details"]["extracted_text"] == "ABC123"
+        assert result["details"]["avg_confidence"] == 0.9  # PSM 7's higher confidence
+
+    def test_ocr_method_updated(self):
+        """OCR method string should reflect upscaling and multi-PSM usage."""
+        img = _create_test_image(400, 300)
+        with patch("app.analysis.checks.pytesseract.image_to_string", return_value=""), \
+             patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["-1", "-1"]}):
+            result = check_ocr(img)
+        assert "Tesseract" in result["details"]["method"]
+        assert "upscaled" in result["details"]["method"].lower()
 
 
 # =====================================================================

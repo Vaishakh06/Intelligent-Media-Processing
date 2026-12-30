@@ -13,7 +13,7 @@ and returns structured analysis results through APIs.
 | API | FastAPI (Python) | Upload, status, results endpoints |
 | Worker | RQ + Redis (Python) | Background image analysis jobs |
 | Database | Supabase PostgreSQL | Job metadata and analysis results |
-| Storage | Supabase Storage (private bucket) | Secure image storage with signed URLs |
+| Storage | Supabase Storage (private bucket) | Secure storage of uploaded vehicle images |
 | Queue | Redis | Durable job queue for RQ worker |
 
 ### Analysis Checks (7 checks)
@@ -51,12 +51,12 @@ intelligent-media-pipeline/
 │   │   └── models.py        # SQLAlchemy models
 │   ├── jobs/
 │   │   ├── __init__.py
-│   │   ├── queue.py         # RQ queue management + recovery
-│   │   ├── tasks.py         # Background processing task
-│   │   └── worker.py        # Worker entrypoint
+│   │   ├── rq_queue.py         # RQ queue management + recovery
+│   │   ├── tasks.py            # Background processing task
+│   │   └── worker.py           # Worker entrypoint
 │   ├── analysis/
 │   │   ├── __init__.py
-│   │   └── checks.py        # 7 image analysis checks
+│   │   └── checks.py           # 7 image analysis checks
 │   └── models/
 │       └── __init__.py
 ├── alembic/
@@ -76,8 +76,8 @@ intelligent-media-pipeline/
 ├── .gitignore
 ├── Dockerfile               # Container image (Tesseract + OpenCV)
 ├── docker-compose.yml       # Local development services
-├── railway.toml             # Railway deployment configuration
 ├── requirements.txt         # Python dependencies
+├── start.sh                 # Production entrypoint (FastAPI + RQ worker)
 └── README.md
 ```
 
@@ -147,7 +147,7 @@ Upload a vehicle image for asynchronous processing.
 {
   "processing_id": "660e8400-e29b-41d4-a716-446655440000",
   "status": "completed",
-  "message": "Image uploaded successfully. Processing queued.",
+  "message": "Exact duplicate detected. Existing analysis results reused.",
   "duplicate_of": "550e8400-e29b-41d4-a716-446655440000"
 }
 ```
@@ -241,9 +241,17 @@ Get structured analysis results.
 
 ### GET `/api/health`
 Health check. Returns `{"status": "ok"}`.
-
 ### Interactive API Docs
-Visit `https://your-app.railway.app/docs` for Swagger UI.
+
+Visit `https://intelligent-media-processing-6ks5.onrender.com/docs` for Swagger UI.
+
+### Live Application
+
+The application is deployed on Render Free Tier:
+
+- **API base URL**: `https://intelligent-media-processing-6ks5.onrender.com`
+- **Health check**: `https://intelligent-media-processing-6ks5.onrender.com/api/health`
+- **Swagger UI**: `https://intelligent-media-processing-6ks5.onrender.com/docs`
 
 ## Setup
 
@@ -256,8 +264,8 @@ Visit `https://your-app.railway.app/docs` for Swagger UI.
 cp .env.example .env
 ```
 
-3. Edit `.env` with your Supabase URL, service role key, and other settings.
-4. Start local services:
+3. Edit `.env` with your Supabase URL, service role key, Upstash Redis URL, and other settings before running the application.
+4. Start supporting services (Redis and PostgreSQL) using Docker Compose:
 
 ```bash
 docker-compose up -d
@@ -269,13 +277,13 @@ docker-compose up -d
 alembic upgrade head
 ```
 
-6. Start the API:
+6. Start the FastAPI server:
 
 ```bash
 uvicorn app.main:app --reload
 ```
 
-7. Start the worker (separate terminal):
+7. Start the RQ worker (in a separate terminal):
 
 ```bash
 python app/jobs/worker.py
@@ -291,7 +299,7 @@ pytest
 
 ### Deployment (Render Free Tier + Supabase + Upstash Redis)
 
-This application is designed to deploy on **Render's free tier** with **Supabase** (free tier) for database and storage, and **Upstash Redis** (free tier) for the job queue. No credit card required for any of these services' free tiers.
+This application is designed to deploy on **Render's free tier** with **Supabase** (free tier) for database and storage, and **Upstash Redis** (free tier) for the job queue.
 
 #### Prerequisites
 
@@ -365,12 +373,38 @@ DATABASE_URL=<your-supabase-url> alembic upgrade head
 
 | Metric | Count |
 |--------|-------|
-| Total tests | 82 |
-| Passed | 82 |
+| Total tests | 96 |
+| Passed | 96 |
 | Failed | 0 |
-| Skipped | 1 (OCR integration — Tesseract binary not installed in test environment) |
+| Skipped | 1 (OCR integration — Tesseract binary not installed in host test environment) |
+
+### Live Testing Results
+
+The deployed application was tested with three unique sample images:
+
+| Image | Upload | Processing Status | Analysis Checks | Failed Checks |
+|-------|--------|-------------------|-----------------|---------------|
+| Sample 1 | Success | Completed | 7/7 | 0 |
+| Sample 2 | Success | Completed | 7/7 | 0 |
+| Sample 3 | Success | Completed | 7/7 | 0 |
+
+All three images completed all seven analysis checks with zero failed checks. OCR returned `no_text` for these samples (no number plate text detected in the test images); this does not indicate a failure of the OCR system.
+
+Duplicate handling was also tested:
+- Exact duplicate detection correctly identified a previously uploaded image.
+- Duplicate processing was avoided (no redundant analysis).
+- `GET /api/results/{processing_id}` correctly returned all seven original analysis results for the duplicate job after the duplicate-results fix.
 
 Docker build and startup verified successfully. Memory usage ~96.52 MiB (well within Render's 512 MB free-tier limit). Tesseract, OpenCV, PIL, imagehash, and pytesseract confirmed working inside the container.
+
+## Live Testing Screenshots
+
+Screenshots of the deployed application's results for the three sample images and the duplicate detection test are not yet included in the repository. Add the following files to `intelligent-media-pipeline/` to include them:
+
+- `sample1_results.png` — Sample image 1 results.
+- `sample2_results.png` — Sample image 2 results.
+- `sample3_results.png` — Sample image 3 results.
+- `duplicate_results.png` — Exact duplicate detection and reused results.
 
 ## AI Usage Disclosure
 
@@ -384,7 +418,7 @@ by the developer before inclusion.
 - Indian vehicle registration plates follow `AA DD AA DDDD` format (e.g., MH12DE1234)
 - OCR accuracy depends on image quality, plate angle, resolution, and lighting
 - Free-tier hosting services may sleep after inactivity
-- Users have access to Supabase and Railway accounts
+- Users have access to Supabase and Upstash accounts
 
 ### Trade-offs
 - **Supabase Storage + PostgreSQL** instead of separate S3 + EC2: Simplifies infrastructure, single provider
@@ -399,6 +433,5 @@ by the developer before inclusion.
 - Plate validation checks format only, NOT registration authenticity
 - OCR accuracy depends on image quality and plate angle
 - Perceptual hashing may miss resized or heavily re-compressed duplicates
-- Free-tier services may hibernate after inactivity (acceptable for demo)
-- Supabase Storage client not tested against live Supabase in this environment (no credentials available)
+- Render Free Tier may sleep after inactivity, causing a cold-start delay on the first request
 - Tesseract OCR binary not available in test environment (integration test skipped)

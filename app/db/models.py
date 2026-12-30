@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from threading import Lock
 from typing import Optional
 
 from sqlalchemy import (
@@ -117,6 +118,11 @@ class DuplicateRelationship(Base):
     )
 
 
+# Module-level engine cache. All callers share one connection pool.
+_engine = None
+_engine_lock = Lock()
+
+
 def get_database_url() -> str:
     import os
     from app.config import settings
@@ -124,8 +130,26 @@ def get_database_url() -> str:
 
 
 def create_engine_from_config():
-    database_url = get_database_url()
-    return create_engine(database_url, pool_pre_ping=True)
+    """Create and cache a single SQLAlchemy engine.
+
+    The engine is cached at module level so that all callers share one
+    connection pool instead of creating a new engine (and pool) on every
+    call. Without caching, each call to get_session() would spawn a new
+    engine with its own pool, quickly exhausting Supabase's connection
+    limit (15 in session mode).
+
+    Double-checked locking ensures that concurrent calls during module
+    initialization do not create duplicate engines.
+    """
+    global _engine
+    if _engine is None:
+        with _engine_lock:
+            if _engine is None:
+                database_url = get_database_url()
+                _engine = create_engine(
+                    database_url, pool_pre_ping=True, pool_size=3, max_overflow=0
+                )
+    return _engine
 
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False)

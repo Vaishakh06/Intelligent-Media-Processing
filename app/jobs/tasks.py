@@ -10,7 +10,7 @@ import numpy as np
 from app.config import settings
 from app.db.database import get_engine, SessionLocal
 from app.db.models import ProcessingJob, AnalysisResult
-from app.core.storage import StorageClient, StorageError
+from app.core.storage import StorageClient
 from app.jobs.rq_queue import get_retry_intervals
 from app.analysis.checks import run_all_checks
 import imagehash
@@ -20,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 def _get_db_session():
     return SessionLocal(bind=get_engine())
+
+
+def _close_session(session):
+    """Close a session without allowing cleanup failures to mask worker errors."""
+    if session is None:
+        return
+    try:
+        session.close()
+    except Exception:
+        logger.exception("Failed to close database session")
 
 
 def _safe_commit(session):
@@ -109,36 +119,6 @@ def _get_existing_similar_hashes(session, exclude_job_id: UUID) -> list[imagehas
     return hashes
 
 
-def _store_phash(session, job: ProcessingJob, phash_str: str):
-    """Store perceptual hash in a duplicate_similar analysis result for future comparison."""
-    # Check if a duplicate_similar result already exists
-    existing = (
-        session.query(AnalysisResult)
-        .filter(AnalysisResult.job_id == job.id)
-        .filter(AnalysisResult.check_name == "duplicate_similar")
-        .first()
-    )
-    if existing:
-        existing.check_result = {
-            **existing.check_result,
-            "details": {**existing.check_result.get("details", {}), "phash": phash_str},
-        }
-        session.add(existing)
-    else:
-        ar = AnalysisResult(
-            job_id=job.id,
-            check_name="duplicate_similar",
-            check_result={"outcome": "stored_for_comparison"},
-            confidence=1.0,
-        )
-        ar.check_result = {
-            "outcome": "stored_for_comparison",
-            "details": {"phash": phash_str},
-        }
-        session.add(ar)
-    _safe_commit(session)
-
-
 def process_image(processing_id: str):
     """
     RQ job function to process an uploaded image.
@@ -151,9 +131,11 @@ def process_image(processing_id: str):
     saves results to database, updates job status.
     """
     job_id = UUID(processing_id)
-    session = _get_db_session()
+    session = None
 
     try:
+        session = _get_db_session()
+
         # Fetch the job from the database
         db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
         if db_job is None:
@@ -169,19 +151,14 @@ def process_image(processing_id: str):
         _safe_commit(session)
 
         logger.info("Job %s: status -> processing", processing_id)
+        storage_path = db_job.storage_path
+        sha256_hash = db_job.sha256
+        _close_session(session)
+        session = None
 
         # Download image from storage
         storage = StorageClient()
-        try:
-            image_bytes = storage.download(db_job.storage_path)
-        except StorageError as exc:
-            logger.error("Failed to download image for job %s: %s", processing_id, exc)
-            db_job.status = "failed"
-            db_job.failed_at = datetime.now(timezone.utc)
-            db_job.error_message = f"Storage download failed: {exc}"
-            session.add(db_job)
-            _safe_commit(session)
-            return
+        image_bytes = storage.download(storage_path)
 
         # Open image with Pillow
         from PIL import Image
@@ -189,27 +166,39 @@ def process_image(processing_id: str):
         if image.mode != "RGB":
             image = image.convert("RGB")
 
+        session = _get_db_session()
+        db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if db_job is None:
+            logger.error("Job %s not found in database", processing_id)
+            return
         _update_heartbeat(session, db_job)
 
         # Get existing hashes for duplicate detection
         existing_exact_hashes = _get_existing_exact_hashes(session, job_id)
         existing_similar_hashes = _get_existing_similar_hashes(session, job_id)
+        _close_session(session)
+        session = None
 
         # Run all analysis checks
         analysis_results = run_all_checks(
             image=image,
             image_bytes=image_bytes,
-            sha256_hash=db_job.sha256,
+            sha256_hash=sha256_hash,
             existing_exact_hashes=existing_exact_hashes,
             existing_similar_hashes=existing_similar_hashes,
         )
 
         # Store perceptual hash for future similar-duplicate comparisons
-        sim_result = analysis_results.get("duplicate_similar", {})
-        sim_details = sim_result.get("details", {})
-        # We need to recompute and store phash since run_all_checks doesn't return it
-        phash = imagehash.average_hash(image)
-        _store_phash(session, db_job, str(phash))
+        sim_result = analysis_results.get("duplicate_similar")
+        if sim_result is not None:
+            sim_details = sim_result.setdefault("details", {})
+            sim_details["phash"] = str(imagehash.average_hash(image))
+
+        session = _get_db_session()
+        db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if db_job is None:
+            logger.error("Job %s not found in database", processing_id)
+            return
 
         # Save all analysis results to database
         for check_name, result in analysis_results.items():
@@ -234,10 +223,24 @@ def process_image(processing_id: str):
         logger.info("Job %s: status -> completed", processing_id)
 
     except Exception as exc:
-        # Increment database-tracked retry count (RQ Job 1.x uses retries_left,
-        # not retry_count, so we track attempts in the database)
+        if session is not None:
+            try:
+                session.rollback()
+            except Exception:
+                logger.exception("Failed to roll back database session")
+            _close_session(session)
+            session = None
+
+        # Use a fresh session after a failed database operation. The failed
+        # session may have an invalid transaction or broken SSL connection.
+        recovery_session = None
         try:
-            db_job = session.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+            recovery_session = _get_db_session()
+            db_job = (
+                recovery_session.query(ProcessingJob)
+                .filter(ProcessingJob.id == job_id)
+                .first()
+            )
             if db_job:
                 db_job.retry_count = int(db_job.retry_count or 0) + 1
                 retry_count = db_job.retry_count
@@ -271,8 +274,8 @@ def process_image(processing_id: str):
                         int((db_job.next_retry_at - datetime.now(timezone.utc)).total_seconds()),
                     )
 
-                session.add(db_job)
-                _safe_commit(session)
+                recovery_session.add(db_job)
+                _safe_commit(recovery_session)
             else:
                 logger.error(
                     "Job %s: processing failed: %s",
@@ -281,20 +284,20 @@ def process_image(processing_id: str):
                 )
                 logger.debug("Traceback: %s", traceback.format_exc())
         except Exception as db_exc:
-            # DB operation failed during error handling - session may be
-            # compromised (e.g., SSL connection terminated). Roll back and
-            # log, then re-raise so RQ can still handle retries.
             logger.error(
                 "Job %s: failed to update job status after error: %s",
                 processing_id,
                 db_exc,
             )
-            try:
-                session.rollback()
-            except Exception:
-                pass
+            if recovery_session is not None:
+                try:
+                    recovery_session.rollback()
+                except Exception:
+                    logger.exception("Failed to roll back recovery database session")
+        finally:
+            _close_session(recovery_session)
 
         # Re-raise so RQ can handle retries via its Retry mechanism
         raise
     finally:
-        session.close()
+        _close_session(session)

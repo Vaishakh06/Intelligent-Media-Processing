@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.main import app
 from app.api.dependencies import get_db_session, get_storage_client
 from app.core.storage import StorageClient, StorageError
-from app.db.models import ProcessingJob, DuplicateRelationship
+from app.db.models import ProcessingJob, AnalysisResult, DuplicateRelationship
 from app.jobs.rq_queue import (
     enqueue_job,
     enqueue_job_safe,
@@ -232,13 +232,70 @@ class TestProcessImageTask:
              patch("app.jobs.tasks.run_all_checks", return_value={}), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             process_image(processing_id)
 
         assert mock_db_job.status == "completed"
         assert mock_db_job.completed_at is not None
         mock_session.commit.assert_called()
+        assert mock_session.close.called
+
+    def test_process_image_stores_one_actual_duplicate_similar_result(self):
+        """The perceptual hash should be merged into the real analysis result."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "pending"
+        mock_db_job.sha256 = "test_hash"
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        analysis_results = {
+            "blur": {"check_name": "blur", "confidence": 0.9},
+            "brightness": {"check_name": "brightness", "confidence": 0.9},
+            "dimensions": {"check_name": "dimensions", "confidence": 0.9},
+            "ocr": {"check_name": "ocr", "confidence": 0.9},
+            "plate_validation": {"check_name": "plate_validation", "confidence": 0.9},
+            "duplicate_exact": {"check_name": "duplicate_exact", "confidence": 1.0},
+            "duplicate_similar": {
+                "check_name": "duplicate_similar",
+                "outcome": "visually_unique",
+                "confidence": 0.8,
+                "details": {"min_hamming_distance": 20},
+            },
+        }
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", return_value=analysis_results), \
+             patch("app.jobs.tasks.imagehash.average_hash", return_value="phash-value"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
+            process_image(processing_id)
+
+        saved_results = [
+            call.args[0]
+            for call in mock_session.add.call_args_list
+            if isinstance(call.args[0], AnalysisResult)
+        ]
+        duplicate_results = [
+            result for result in saved_results
+            if result.check_name == "duplicate_similar"
+        ]
+
+        assert len(saved_results) == 7
+        assert len(duplicate_results) == 1
+        assert duplicate_results[0].check_result["outcome"] == "visually_unique"
+        assert duplicate_results[0].check_result["details"]["min_hamming_distance"] == 20
+        assert duplicate_results[0].check_result["details"]["phash"] == "phash-value"
 
     def test_process_image_job_not_found(self):
         """Test processing task when job not found in DB."""
@@ -272,14 +329,68 @@ class TestProcessImageTask:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Simulated processing error")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Simulated processing error"):
                 process_image(processing_id)
 
         assert mock_db_job.status == "pending"
         assert mock_db_job.retry_count == 1
         assert mock_db_job.next_retry_at is not None
+        assert mock_session.close.called
+
+    def test_process_image_storage_failure_uses_retry_status_and_reraises(self):
+        """Transient storage failures should use the existing retry mechanism."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        storage_error = StorageError("temporary storage outage")
+        mock_storage.download.side_effect = storage_error
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage):
+            with pytest.raises(StorageError) as raised:
+                process_image(processing_id)
+
+        assert raised.value is storage_error
+        assert mock_db_job.status == "pending"
+        assert mock_db_job.retry_count == 1
+        assert mock_db_job.next_retry_at is not None
+        mock_session.close.assert_called()
+
+    def test_process_image_storage_failure_exhausted_retries(self):
+        """Storage failures should be terminal after retry_count exceeds MAX_RETRIES."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = settings.MAX_RETRIES
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+
+        mock_session = MagicMock()
+        mock_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        mock_storage = MagicMock()
+        mock_storage.download.side_effect = StorageError("storage unavailable")
+
+        with patch("app.jobs.tasks._get_db_session", return_value=mock_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage):
+            with pytest.raises(StorageError):
+                process_image(processing_id)
+
+        assert mock_db_job.status == "failed"
+        assert mock_db_job.retry_count == settings.MAX_RETRIES + 1
+        assert mock_db_job.failed_at is not None
+        assert mock_db_job.next_retry_at is None
 
     def test_process_image_failure_retries_exhausted(self):
         """Test processing task failure with retries exhausted."""
@@ -306,8 +417,7 @@ class TestProcessImageTask:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Final failure")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Final failure"):
                 process_image(processing_id)
 
@@ -379,19 +489,12 @@ class TestTransactionRecovery:
              patch("app.jobs.tasks.run_all_checks", return_value={}), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="bool_ is not JSON serializable"):
                 process_image(processing_id)
 
-        assert events == [
-            "commit",
-            "commit",
-            "commit",
-            "commit",
-            "rollback",
-            "commit",
-        ]
+        assert events.count("rollback") == 2
+        assert events.index("rollback") < events.index("commit", events.index("rollback"))
         assert persisted_status["status"] == "pending"
         assert persisted_status["retry_count"] == 1
         assert persisted_status["error_message"] == (
@@ -425,8 +528,7 @@ class TestTransactionRecovery:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Processing error")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Commit failed"):
                 process_image(processing_id)
 
@@ -501,13 +603,141 @@ class TestTransactionRecovery:
              patch("app.jobs.tasks.run_all_checks", return_value={}), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash", mock_store_phash):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="SSL SYSCALL error: EOF detected"):
                 process_image(processing_id)
 
         # rollback should have been called (from inner except in exception handler)
         mock_session.rollback.assert_called()
+
+    def test_store_phash_ssl_failure_uses_fresh_session_and_preserves_original_error(self):
+        """A broken phash session is rolled back and closed before status recovery."""
+        processing_id = str(uuid.uuid4())
+        events = []
+
+        def make_job():
+            job = MagicMock(spec=ProcessingJob)
+            job.id = uuid.UUID(processing_id)
+            job.status = "processing"
+            job.retry_count = 0
+            job.storage_path = "uploads/test/test.jpg"
+            job.sha256 = "test_hash"
+            return job
+
+        initial_job = make_job()
+        analysis_job = make_job()
+        store_job = make_job()
+        recovery_job = make_job()
+
+        initial_session = MagicMock()
+        initial_session.query.return_value.filter.return_value.first.return_value = initial_job
+        initial_session.close.side_effect = lambda: events.append("initial_close")
+
+        analysis_session = MagicMock()
+        analysis_session.query.return_value.filter.return_value.first.return_value = analysis_job
+        analysis_session.close.side_effect = lambda: events.append("analysis_close")
+
+        original_error = psycopg2.OperationalError(
+            "SSL SYSCALL error: EOF detected"
+        )
+
+        store_session = MagicMock()
+        store_session.query.side_effect = original_error
+        store_session.rollback.side_effect = lambda: events.append("store_rollback")
+        store_session.close.side_effect = lambda: events.append("store_close")
+
+        recovery_session = MagicMock()
+        recovery_query = MagicMock()
+        recovery_query.filter.return_value.first.return_value = recovery_job
+        recovery_session.query.side_effect = lambda *args, **kwargs: (
+            events.append("recovery_query") or recovery_query
+        )
+        recovery_session.close.side_effect = lambda: events.append("recovery_close")
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        sessions = iter([
+            initial_session,
+            analysis_session,
+            store_session,
+            recovery_session,
+        ])
+
+        with patch("app.jobs.tasks._get_db_session", side_effect=lambda: next(sessions)), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", return_value={}), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
+            with pytest.raises(psycopg2.OperationalError, match="SSL SYSCALL error"):
+                process_image(processing_id)
+
+        assert events.index("store_rollback") < events.index("recovery_query")
+        assert "store_close" in events
+        assert "recovery_close" in events
+        assert recovery_job.status == "pending"
+        assert recovery_job.retry_count == 1
+        assert recovery_session.commit.called
+
+    def test_database_unavailable_during_error_handling_preserves_original_error(self):
+        """Failure to create a recovery session must not mask the processing error."""
+        processing_id = str(uuid.uuid4())
+
+        mock_db_job = MagicMock(spec=ProcessingJob)
+        mock_db_job.id = uuid.UUID(processing_id)
+        mock_db_job.status = "processing"
+        mock_db_job.retry_count = 0
+        mock_db_job.storage_path = "uploads/test/test.jpg"
+        mock_db_job.sha256 = "test_hash"
+
+        initial_session = MagicMock()
+        initial_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        analysis_session = MagicMock()
+        analysis_session.query.return_value.filter.return_value.first.return_value = mock_db_job
+
+        original_error = psycopg2.OperationalError(
+            "SSL SYSCALL error: EOF detected"
+        )
+
+        store_session = MagicMock()
+        store_session.query.side_effect = original_error
+
+        recovery_error = psycopg2.OperationalError("database unavailable")
+        sessions = iter([
+            initial_session,
+            analysis_session,
+            store_session,
+        ])
+
+        def get_session():
+            try:
+                return next(sessions)
+            except StopIteration:
+                raise recovery_error
+
+        mock_storage = MagicMock()
+        img_buf = io.BytesIO()
+        PILImage.new("RGB", (10, 10), color=(128, 128, 128)).save(img_buf, format="JPEG")
+        mock_storage.download.return_value = img_buf.getvalue()
+
+        with patch("app.jobs.tasks._get_db_session", side_effect=get_session), \
+             patch("app.jobs.tasks.StorageClient", return_value=mock_storage), \
+             patch("app.jobs.tasks.run_all_checks", return_value={}), \
+             patch("app.jobs.tasks.imagehash"), \
+             patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
+            with pytest.raises(psycopg2.OperationalError) as raised:
+                process_image(processing_id)
+
+        assert raised.value is original_error
+        initial_session.close.assert_called_once()
+        analysis_session.close.assert_called_once()
+        store_session.rollback.assert_called_once()
+        store_session.close.assert_called_once()
 
 class TestUploadEnqueueIntegration:
     def test_upload_enqueues_job(self, client, mock_db_session, mock_storage_client, override_deps):
@@ -814,8 +1044,7 @@ class TestRetryHandling:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Simulated error")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Simulated error"):
                 process_image(processing_id)
 
@@ -847,8 +1076,7 @@ class TestRetryHandling:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Final failure")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Final failure"):
                 process_image(processing_id)
 
@@ -882,8 +1110,7 @@ class TestRetryHandling:
              patch("app.jobs.tasks.run_all_checks", side_effect=Exception("Error 1")), \
              patch("app.jobs.tasks.imagehash"), \
              patch("app.jobs.tasks._get_existing_exact_hashes", return_value=[]), \
-             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]), \
-             patch("app.jobs.tasks._store_phash"):
+             patch("app.jobs.tasks._get_existing_similar_hashes", return_value=[]):
             with pytest.raises(Exception, match="Error 1"):
                 process_image(processing_id)
 

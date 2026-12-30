@@ -304,12 +304,19 @@ async def get_job_results(
 
     checks = {}
     for ar in results:
+        details = dict(ar.check_result.get("details", {}))
+        outcome = ar.check_result.get("outcome", "unknown")
+        if duplicate_rel is not None and ar.check_name == "duplicate_exact":
+            outcome = "exact_duplicate"
+            details["is_duplicate"] = True
+            details["duplicate_of"] = str(duplicate_rel.duplicate_job_id)
+
         checks[ar.check_name] = AnalysisCheckResult(
             check_name=ar.check_name,
-            outcome=ar.check_result.get("outcome", "unknown"),
+            outcome=outcome,
             score=ar.check_result.get("score"),
             confidence=ar.confidence,
-            details=ar.check_result.get("details", {}),
+            details=details,
         )
 
     # Build summary

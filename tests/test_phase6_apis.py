@@ -374,6 +374,59 @@ class TestDuplicateResults:
         assert data["summary"]["completed_checks"] == 2
         assert data["summary"]["failed_checks"] == 0
 
+    def test_duplicate_exact_result_is_corrected_without_changing_original(
+        self, client, mock_db_session, mock_storage_client, override_deps
+    ):
+        """Duplicate responses should report exact_duplicate while retaining all checks."""
+        duplicate_job_id = uuid.uuid4()
+        original_job_id = uuid.uuid4()
+
+        mock_job = MagicMock(spec=ProcessingJob)
+        mock_job.id = duplicate_job_id
+        mock_job.status = "completed"
+
+        mock_dup_rel = MagicMock(spec=DuplicateRelationship)
+        mock_dup_rel.duplicate_job_id = original_job_id
+
+        check_names = [
+            "blur",
+            "brightness",
+            "dimensions",
+            "ocr",
+            "plate_validation",
+            "duplicate_exact",
+            "duplicate_similar",
+        ]
+        original_results = []
+        for check_name in check_names:
+            mock_result = MagicMock(spec=AnalysisResult)
+            mock_result.check_name = check_name
+            mock_result.check_result = {
+                "outcome": "unique" if check_name == "duplicate_exact" else "ok",
+                "details": {
+                    "original": True,
+                    "hash": "original-hash",
+                },
+            }
+            mock_result.confidence = 1.0
+            original_results.append(mock_result)
+
+        mock_db_session.query.return_value.filter.return_value.first.return_value = mock_job
+        mock_db_session.query.return_value.filter.return_value.filter.return_value.first.return_value = mock_dup_rel
+        mock_db_session.query.return_value.filter.return_value.all.return_value = original_results
+
+        response = client.get(f"/api/results/{duplicate_job_id}")
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert set(data["checks"]) == set(check_names)
+        assert data["checks"]["duplicate_exact"]["outcome"] == "exact_duplicate"
+        assert data["checks"]["duplicate_exact"]["details"]["is_duplicate"] is True
+        assert data["checks"]["duplicate_exact"]["details"]["duplicate_of"] == str(original_job_id)
+        assert data["checks"]["duplicate_exact"]["details"]["original"] is True
+        assert data["checks"]["duplicate_exact"]["details"]["hash"] == "original-hash"
+        assert data["processing_id"] == str(duplicate_job_id)
+
 
 # =====================================================================
 # Upload endpoint still works (backward compatibility)

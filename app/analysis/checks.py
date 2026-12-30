@@ -247,37 +247,33 @@ def check_ocr(image: Image.Image) -> dict:
         # Contrast enhancement
         enhanced = cv2.equalizeHist(upscaled)
 
-        # Try multiple PSM modes and select the best result
+        # Use a single PSM 7 invocation. image_to_data() provides both text
+        # and confidence, avoiding separate image_to_string/image_to_data calls.
         whitelist = r"-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-        results = []
+        custom_config = f"--oem 3 --psm 7 {whitelist}"
+        data = pytesseract.image_to_data(
+            enhanced,
+            config=custom_config,
+            output_type=pytesseract.Output.DICT,
+            timeout=30,
+        )
 
-        for psm in [6, 7, 11]:
-            custom_config = f"--oem 3 --psm {psm} {whitelist}"
-            text = pytesseract.image_to_string(enhanced, config=custom_config).strip()
-            data = pytesseract.image_to_data(enhanced, config=custom_config, output_type=pytesseract.Output.DICT)
-            confidences = [int(c) for c in data["conf"] if int(c) > 0]
-            avg_confidence = sum(confidences) / len(confidences) / 100.0 if confidences else 0.0
-
-            results.append({
-                "psm": psm,
-                "text": text,
-                "confidence": avg_confidence,
-                "text_length": len(text),
-            })
-
-        # Select best result: prioritize non-empty text, then highest confidence
-        best = None
-        for r in results:
-            if r["text"]:
-                if best is None or r["confidence"] > best["confidence"]:
-                    best = r
-
-        if best is None:
-            # No text found with any PSM mode; use PSM 7 result as baseline
-            best = results[1]  # PSM 7 result
-
-        text = best["text"].strip()
-        confidence = best["confidence"]
+        words = [
+            str(word).strip()
+            for word in data.get("text", [])
+            if str(word).strip()
+        ]
+        text = " ".join(words).strip()
+        confidences = [
+            int(confidence)
+            for confidence in data.get("conf", [])
+            if int(confidence) > 0
+        ]
+        confidence = (
+            sum(confidences) / len(confidences) / 100.0
+            if confidences
+            else 0.0
+        )
 
         outcome = "text_found" if text else "no_text"
 
@@ -291,7 +287,7 @@ def check_ocr(image: Image.Image) -> dict:
                 "extracted_text": text if text else None,
                 "text_length": len(text),
                 "avg_confidence": round(confidence, 2),
-                "method": "Tesseract OCR (psm 6/7/11, alphanumeric whitelist, upscaled 2x)",
+                "method": "Tesseract OCR (psm 7, alphanumeric whitelist, upscaled 2x)",
                 "limitation": "OCR accuracy depends on image quality, plate angle, resolution, and lighting",
             },
         }

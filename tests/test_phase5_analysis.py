@@ -173,9 +173,10 @@ class TestOCRCheck:
     def test_no_text_image(self):
         """An image with no text should return no_text outcome."""
         img = _create_test_image(400, 300)
-        # All three PSM modes return empty text
-        with patch("app.analysis.checks.pytesseract.image_to_string", return_value=""), \
-             patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["-1", "-1"]}):
+        with patch(
+            "app.analysis.checks.pytesseract.image_to_data",
+            return_value={"text": ["", ""], "conf": ["-1", "-1"]},
+        ):
             result = check_ocr(img)
         assert result["check_name"] == "ocr"
         assert result["outcome"] == "no_text"
@@ -186,9 +187,13 @@ class TestOCRCheck:
     def test_ocr_structure(self):
         """OCR result should have all required fields."""
         img = _create_test_image(400, 300)
-        # All three PSM modes return "MH12DE1234" with confidence
-        with patch("app.analysis.checks.pytesseract.image_to_string", return_value="MH12DE1234"), \
-             patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["85", "90", "-1"]}):
+        with patch(
+            "app.analysis.checks.pytesseract.image_to_data",
+            return_value={
+                "text": ["MH12DE1234", ""],
+                "conf": ["85", "-1"],
+            },
+        ):
             result = check_ocr(img)
         assert result["check_name"] == "ocr"
         assert "confidence" in result
@@ -198,57 +203,44 @@ class TestOCRCheck:
         assert result["details"]["extracted_text"] == "MH12DE1234"
         assert result["outcome"] == "text_found"
 
-    def test_ocr_psm_selection(self):
-        """PSM selection should prefer non-empty text with highest confidence."""
-        img = _create_test_image(400, 300)
-
-        # PSM 6 returns empty, PSM 7 returns "MH12DE1234" with low confidence,
-        # PSM 11 returns "MH12DE1234" with high confidence → PSM 11 should win
-        string_values = ["", "MH12DE1234", "MH12DE1234"]
-        conf_values = [
-            {"conf": ["-1", "-1"]},
-            {"conf": ["50", "60", "-1"]},
-            {"conf": ["85", "90", "-1"]},
-        ]
-
-        with patch("app.analysis.checks.pytesseract.image_to_string", side_effect=string_values), \
-             patch("app.analysis.checks.pytesseract.image_to_data", side_effect=conf_values):
-            result = check_ocr(img)
-
-        assert result["check_name"] == "ocr"
-        assert result["outcome"] == "text_found"
-        assert result["details"]["extracted_text"] == "MH12DE1234"
-        assert result["details"]["avg_confidence"] == 0.88  # PSM 11's confidence: (85+90)/2/100 = 0.875 -> 0.88
-
-    def test_ocr_psm_first_non_empty(self):
-        """If multiple PSM modes return text, highest confidence wins."""
-        img = _create_test_image(400, 300)
-
-        # PSM 6 returns "ABC123" with 50% confidence, PSM 7 returns "ABC123" with 90% confidence
-        string_values = ["ABC123", "ABC123", ""]
-        conf_values = [
-            {"conf": ["50", "-1"]},
-            {"conf": ["90", "-1"]},
-            {"conf": ["-1", "-1"]},
-        ]
-
-        with patch("app.analysis.checks.pytesseract.image_to_string", side_effect=string_values), \
-             patch("app.analysis.checks.pytesseract.image_to_data", side_effect=conf_values):
-            result = check_ocr(img)
-
-        assert result["check_name"] == "ocr"
-        assert result["outcome"] == "text_found"
-        assert result["details"]["extracted_text"] == "ABC123"
-        assert result["details"]["avg_confidence"] == 0.9  # PSM 7's higher confidence
-
     def test_ocr_method_updated(self):
-        """OCR method string should reflect upscaling and multi-PSM usage."""
+        """OCR method string should reflect upscaling and PSM 7 usage."""
         img = _create_test_image(400, 300)
-        with patch("app.analysis.checks.pytesseract.image_to_string", return_value=""), \
-             patch("app.analysis.checks.pytesseract.image_to_data", return_value={"conf": ["-1", "-1"]}):
+        with patch(
+            "app.analysis.checks.pytesseract.image_to_data",
+            return_value={"text": [""], "conf": ["-1"]},
+        ):
             result = check_ocr(img)
         assert "Tesseract" in result["details"]["method"]
         assert "upscaled" in result["details"]["method"].lower()
+        assert "psm 7" in result["details"]["method"].lower()
+
+    def test_ocr_timeout_returns_structured_error(self):
+        """Tesseract timeout should become a structured OCR error."""
+        img = _create_test_image(400, 300)
+
+        with patch(
+            "app.analysis.checks.pytesseract.image_to_data",
+            side_effect=TimeoutError("Tesseract timeout"),
+        ):
+            result = check_ocr(img)
+
+        assert result["check_name"] == "ocr"
+        assert result["outcome"] == "error"
+        assert result["confidence"] == 0.0
+        assert "Tesseract timeout" in result["details"]["error"]
+
+    def test_ocr_timeout_keyword_is_bounded(self):
+        """The Tesseract invocation should include a finite timeout."""
+        img = _create_test_image(400, 300)
+
+        with patch(
+            "app.analysis.checks.pytesseract.image_to_data",
+            return_value={"text": [""], "conf": ["-1"]},
+        ) as mock_ocr:
+            check_ocr(img)
+
+        assert mock_ocr.call_args.kwargs["timeout"] == 30
 
 
 # =====================================================================
@@ -281,6 +273,15 @@ class TestIndianPlateValidation:
         result = check_indian_plate("", ocr_confidence=0.0)
         assert result["outcome"] == "no_text"
         assert result["is_valid"] is None
+
+    def test_ocr_error_text_is_safe(self):
+        """OCR errors should not be passed to plate validation as text."""
+        result = check_indian_plate(
+            "",
+            ocr_confidence=0.0,
+        )
+        assert result["outcome"] == "no_text"
+        assert result["details"]["extracted_text"] is None
 
     def test_format_not_authenticity(self):
         """Valid format should not claim authenticity."""
